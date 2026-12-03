@@ -1,9 +1,8 @@
 import { Hono } from "hono";
 import { StatusCodes } from "http-status-codes";
-import { extractStopUpdates } from "./gtfs_rt.js";
 import { DATA } from "./gtfs_schedule.js";
+import { getStopPredictions } from "./predictions.js";
 import { localNow, minutesToDate, upcomingArrivals } from "./schedule.js";
-import { GTFSRT_URL } from "./config.js";
 
 const app = new Hono();
 const tFmt = new Intl.DateTimeFormat([], {
@@ -55,13 +54,20 @@ app.get("/", async (c) => {
     };
   });
 
-  // Fetch real time status data
-  const resp = await fetch(GTFSRT_URL, { method: "GET", redirect: "follow" });
-  const body = new Uint8Array(await resp.arrayBuffer());
-  const stopUpdates = extractStopUpdates(body, route_id, stop_id);
+  // Cache predictions per route/stop. Refresh more often as the next arrival
+  // gets closer; the cache is per-colo and best-effort.
+  const nextScheduledMs = trains.length
+    ? trains[0].scheduledTime.getTime() - now.getTime()
+    : Number.POSITIVE_INFINITY;
+  const predictions = await getStopPredictions(
+    route_id,
+    stop_id,
+    now.getTime(),
+    nextScheduledMs
+  );
 
   // Match each live arrival to the nearest scheduled slot ahead of it.
-  for (const update of stopUpdates) {
+  for (const update of predictions.arrivals) {
     const arrivalTime = new Date(update.arrivalSeconds * 1000);
     for (const train of trains) {
       const tDeltaMin =
@@ -84,8 +90,7 @@ app.get("/", async (c) => {
     isLate: v.isLate,
   }));
 
-  // RTD republishes every 30s, so a 20s cache can never serve data older
-  // than a single feed tick.
+  // Keep the HTTP response cache short; prediction reuse is handled separately.
   return c.json(
     {
       stopDisplayName: stopName,
@@ -93,7 +98,10 @@ app.get("/", async (c) => {
       trains: trainJson,
     },
     200,
-    { "Cache-Control": "public, max-age=20" }
+    {
+      "Cache-Control": "public, max-age=20",
+      "X-Prediction-Cache": predictions.cacheStatus,
+    }
   );
 });
 

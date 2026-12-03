@@ -33,8 +33,16 @@ unknown pair returns `200` with an empty `trains` array.
 Optional `stop_display_name` / `route_display_name` query params override the
 names baked from the GTFS feed.
 
-Responses are sent with `Cache-Control: public, max-age=20`. RTD republishes its
-real-time feed every 30 seconds, so this never serves a stale feed tick.
+Responses are sent with `Cache-Control: public, max-age=20`. Real-time
+predictions are also cached per `(route_id, stop_id)` in the Worker Cache API.
+The cache stores absolute arrival timestamps, so `minutesToArrival` is
+recomputed on every request instead of serving a frozen countdown.
+
+A cached prediction is reused for `clamp(0.3 × time-to-next-arrival, 30s, 3m)`:
+10 minutes out it refreshes after 3 minutes, 2 minutes out after 36 seconds,
+and inside 30 seconds it refreshes on every poll. If the RTD feed fetch fails,
+the last cached prediction is returned with `X-Prediction-Cache: stale`.
+Otherwise the header reports `miss`, `hit`, or `refresh`.
 
 ### Coverage
 
@@ -69,6 +77,7 @@ npm run deploy
 | `src/index.ts` | Hono route: reads query, composes the response |
 | `src/schedule.ts` | Service selection, scheduled arrival lookup, Denver-local time |
 | `src/gtfs_rt.ts` | Reads RTD's real-time protobuf feed |
+| `src/predictions.ts` | Caches and refreshes real-time predictions per route/stop |
 | `src/gtfs_schedule.ts` | Generated schedule data — do not edit by hand |
 | `src/import_gtfs_data.js` | Generates `src/gtfs_schedule.ts` |
 
