@@ -101,9 +101,10 @@ Two details worth knowing if you modify it:
 - **The baked schedule goes stale.** Re-run `npm run import-gtfs` when RTD
   publishes a new feed (they do so about weekly). Nothing currently checks
   currentness, and trips added since the last import will not appear.
-- **Holidays use weekday service.** The baked calendar carries day-of-week flags
-  only. RTD's feed publishes no `calendar_dates` exceptions today, so holidays
-  run weekday schedules for any day RTD runs reduced service.
+- **Holidays use weekday service.** The baked schedule collapses calendar
+  services into day patterns and does not include `calendar_dates` exceptions.
+  RTD's feed publishes no `calendar_dates` exceptions today, so holidays run
+  weekday schedules for any day RTD runs reduced service.
 - **`cars` is usually empty.** GTFS Realtime has no car-count field; the value
   comes from splitting the vehicle label on commas, and most RTD vehicles don't
   encode it.

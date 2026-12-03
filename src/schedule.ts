@@ -57,16 +57,15 @@ export function localNow(now: Date): ServiceDate {
   };
 }
 
-/**
- * Services running today. The baked calendar carries the day-of-week columns
- * from `calendar.txt` as [sun, mon, tue, wed, thu, fri, sat].
- */
-function servicesForToday(local: ServiceDate): string[] {
-  const index = WEEKDAY_NAMES.indexOf(local.weekday);
-  if (index < 0) return [];
-  return DATA.services.filter(
-    (service) => DATA.serviceDays[service]?.[index] === 1
-  );
+function lowerBound(sorted: number[], target: number): number {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (sorted[mid] < target) low = mid + 1;
+    else high = mid;
+  }
+  return low;
 }
 
 /**
@@ -79,22 +78,28 @@ export function upcomingArrivals(
   limit: number,
   local: ServiceDate
 ): number[] {
-  const schedule = DATA.schedules[`${routeId}|${stopId}`];
-  if (!schedule) return [];
+  const day = WEEKDAY_NAMES.indexOf(local.weekday);
+  if (day < 0) return [];
 
-  const services = servicesForToday(local);
-  if (services.length === 0) return [];
+  const group = DATA.dayGroups[day];
+  if (!group) return [];
 
-  const seen = new Set<number>();
-  for (const service of services) {
-    for (const minutes of schedule[service] ?? []) seen.add(minutes);
+  const sorted = DATA.schedules[`${routeId}|${stopId}`]?.[group];
+  if (!sorted || sorted.length === 0) return [];
+
+  const arrivals: number[] = [];
+  for (
+    let i = lowerBound(sorted, local.minutesOfDay);
+    i < sorted.length && arrivals.length < limit;
+    i++
+  ) {
+    arrivals.push(sorted[i]);
+  }
+  for (let i = 0; arrivals.length < limit && i < sorted.length; i++) {
+    arrivals.push(sorted[i] + 1440);
   }
 
-  const sorted = [...seen].sort((a, b) => a - b);
-  const today = sorted.filter((m) => m >= local.minutesOfDay);
-  const tomorrow = sorted.map((m) => m + 1440);
-
-  return [...today, ...tomorrow].slice(0, limit);
+  return arrivals;
 }
 
 /**

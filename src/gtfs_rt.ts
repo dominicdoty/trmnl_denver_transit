@@ -32,6 +32,8 @@ const STOP_TIME_UPDATE_STOP_ID = 4;
 const STOP_TIME_EVENT_TIME = 2;
 const VEHICLE_DESCRIPTOR_LABEL = 2;
 
+const textEncoder = new TextEncoder();
+
 export interface StopUpdate {
   /** Arrival time as a UNIX timestamp in seconds. */
   arrivalSeconds: number;
@@ -40,19 +42,25 @@ export interface StopUpdate {
 }
 
 /**
- * Reads `len` bytes at the reader's position as UTF-8.
- *
- * `protobufjs`'s `reader.string()` always consumes a length prefix first, so it
- * cannot be used after the length has already been read. `utf8.read` also takes
- * (buffer, start, END) — not a length — hence `start + len`.
+ * Reads `len` bytes as UTF-8. `protobufjs`'s `reader.string()` always consumes
+ * a length prefix first, so it cannot be used after the length has already been
+ * read. `utf8.read` also takes (buffer, start, END) — not a length.
  */
-function readString(
-  reader: protobuf.Reader,
-  len: number
-): string {
-  const start = reader.pos;
-  reader.pos += len;
-  return protobuf.util.utf8.read(reader.buf, start, start + len);
+function readStringAt(buf: Uint8Array, start: number, len: number): string {
+  return protobuf.util.utf8.read(buf, start, start + len);
+}
+
+function bytesEqual(
+  buf: Uint8Array,
+  start: number,
+  len: number,
+  expected: Uint8Array
+): boolean {
+  if (len !== expected.length) return false;
+  for (let i = 0; i < len; i++) {
+    if (buf[start + i] !== expected[i]) return false;
+  }
+  return true;
 }
 
 /** protobufjs yields a Long when long.js is configured, a number otherwise. */
@@ -66,8 +74,11 @@ export function extractStopUpdates(
   routeId: string,
   stopId: string
 ): StopUpdate[] {
+  const routeIdBytes = textEncoder.encode(routeId);
+  const stopIdBytes = textEncoder.encode(stopId);
   const results: StopUpdate[] = [];
   const reader = new protobuf.Reader(bytes);
+  const feedLen = reader.len;
 
   while (reader.pos < reader.len) {
     const tag = reader.uint32();
@@ -77,110 +88,135 @@ export function extractStopUpdates(
     }
 
     const entityLen = reader.uint32();
-    const entityStart = reader.pos;
-    const entityEnd = entityStart + entityLen;
+    const entityEnd = reader.pos + entityLen;
 
-    // Parse each entity from its own reader so a malformed entity can only
-    // damage itself, never desync the walk over the rest of the feed.
-    const entity = new protobuf.Reader(bytes.subarray(entityStart, entityEnd));
-    let matchedRoute = false;
-    let cars: string[] = [];
-    const arrivals: number[] = [];
+    // Bound the same reader to this entity instead of allocating a subarray
+    // and Reader per entity. Restore the feed bounds after the entity.
+    reader.len = entityEnd;
 
-    while (entity.pos < entity.len) {
-      const entityTag = entity.uint32();
+    while (reader.pos < entityEnd) {
+      const entityTag = reader.uint32();
       if ((entityTag >>> 3) !== ENTITY_TRIP_UPDATE || (entityTag & 7) !== 2) {
-        entity.skipType(entityTag & 7);
+        reader.skipType(entityTag & 7);
         continue;
       }
 
-      const tripUpdateLen = entity.uint32();
-      const tripUpdateStart = entity.pos;
-      const tripUpdateEnd = tripUpdateStart + tripUpdateLen;
+      const tripUpdateLen = reader.uint32();
+      const tripUpdateEnd = reader.pos + tripUpdateLen;
+      let matchedRoute = false;
+      let labelStart = -1;
+      let labelLen = 0;
+      const arrivals: number[] = [];
 
       // `trip` is field 1 and therefore appears before `stopTimeUpdate`
       // (field 2). Read the route first and, when it doesn't match, jump
       // straight past the whole tripUpdate instead of walking its ~27 stop
       // time updates.
-      matchedRoute = false;
-      while (entity.pos < tripUpdateEnd) {
-        const tripUpdateTag = entity.uint32();
+      while (reader.pos < tripUpdateEnd) {
+        const tripUpdateTag = reader.uint32();
         const field = tripUpdateTag >>> 3;
         if ((tripUpdateTag & 7) !== 2) {
-          entity.skipType(tripUpdateTag & 7);
+          reader.skipType(tripUpdateTag & 7);
           continue;
         }
 
-        const len = entity.uint32();
-        const fieldEnd = entity.pos + len;
+        const len = reader.uint32();
+        const fieldEnd = reader.pos + len;
 
         if (field === TRIP_UPDATE_TRIP) {
-          while (entity.pos < fieldEnd) {
-            const tripTag = entity.uint32();
+          while (reader.pos < fieldEnd) {
+            const tripTag = reader.uint32();
             if ((tripTag >>> 3) === TRIP_DESCRIPTOR_ROUTE_ID && (tripTag & 7) === 2) {
-              const routeLen = entity.uint32();
-              if (readString(entity, routeLen) === routeId) matchedRoute = true;
+              const routeLen = reader.uint32();
+              matchedRoute = bytesEqual(
+                reader.buf,
+                reader.pos,
+                routeLen,
+                routeIdBytes
+              );
+              reader.pos = fieldEnd;
+              break;
             } else {
-              entity.skipType(tripTag & 7);
+              reader.skipType(tripTag & 7);
             }
           }
         } else if (!matchedRoute) {
-          entity.pos = fieldEnd;
+          reader.pos = fieldEnd;
           continue;
         } else if (field === TRIP_UPDATE_VEHICLE) {
-          while (entity.pos < fieldEnd) {
-            const vehicleTag = entity.uint32();
+          while (reader.pos < fieldEnd) {
+            const vehicleTag = reader.uint32();
             if ((vehicleTag >>> 3) === VEHICLE_DESCRIPTOR_LABEL && (vehicleTag & 7) === 2) {
-              const labelLen = entity.uint32();
-              cars = readString(entity, labelLen).split(",");
+              labelLen = reader.uint32();
+              labelStart = reader.pos;
+              reader.pos += labelLen;
             } else {
-              entity.skipType(vehicleTag & 7);
+              reader.skipType(vehicleTag & 7);
             }
           }
         } else if (field === TRIP_UPDATE_STOP_TIME_UPDATE) {
           let matchedStop = false;
-          let arrivalSeconds: number | null = null;
+          let arrivalStart = -1;
+          let arrivalEnd = -1;
 
-          while (entity.pos < fieldEnd) {
-            const stopTag = entity.uint32();
+          // Stop IDs come after arrivals on the wire. Scan the stop update
+          // first and only decode the arrival event for the matching stop.
+          while (reader.pos < fieldEnd) {
+            const stopTag = reader.uint32();
             const stopField = stopTag >>> 3;
             if ((stopTag & 7) !== 2) {
-              entity.skipType(stopTag & 7);
+              reader.skipType(stopTag & 7);
               continue;
             }
-            const stopLen = entity.uint32();
-            const stopEnd = entity.pos + stopLen;
+            const stopLen = reader.uint32();
+            const stopEnd = reader.pos + stopLen;
             if (stopField === STOP_TIME_UPDATE_STOP_ID) {
-              if (readString(entity, stopLen) === stopId) matchedStop = true;
-            } else if (stopField === STOP_TIME_UPDATE_ARRIVAL) {
-              while (entity.pos < stopEnd) {
-                const eventTag = entity.uint32();
-                if ((eventTag >>> 3) === STOP_TIME_EVENT_TIME && (eventTag & 7) === 0) {
-                  arrivalSeconds = readInt64(entity);
-                } else {
-                  entity.skipType(eventTag & 7);
-                }
+              if (bytesEqual(reader.buf, reader.pos, stopLen, stopIdBytes)) {
+                matchedStop = true;
               }
+              reader.pos = stopEnd;
+            } else if (stopField === STOP_TIME_UPDATE_ARRIVAL) {
+              arrivalStart = reader.pos;
+              arrivalEnd = stopEnd;
+              reader.pos = stopEnd;
+            } else {
+              reader.pos = stopEnd;
             }
-            entity.pos = stopEnd;
           }
 
-          if (matchedStop && arrivalSeconds !== null) arrivals.push(arrivalSeconds);
+          if (matchedStop && arrivalStart >= 0) {
+            reader.pos = arrivalStart;
+            let arrivalSeconds: number | null = null;
+            while (reader.pos < arrivalEnd) {
+              const eventTag = reader.uint32();
+              if ((eventTag >>> 3) === STOP_TIME_EVENT_TIME && (eventTag & 7) === 0) {
+                arrivalSeconds = readInt64(reader);
+              } else {
+                reader.skipType(eventTag & 7);
+              }
+            }
+            if (arrivalSeconds !== null) arrivals.push(arrivalSeconds);
+          }
         }
 
         // Always resume at the end of this field, whatever was parsed inside.
-        entity.pos = fieldEnd;
+        reader.pos = fieldEnd;
       }
 
-      if (matchedRoute) {
-        for (const arrivalSeconds of arrivals.splice(0)) {
+      if (matchedRoute && arrivals.length > 0) {
+        const cars =
+          labelStart >= 0
+            ? readStringAt(reader.buf, labelStart, labelLen).split(",")
+            : [];
+        for (const arrivalSeconds of arrivals) {
           results.push({ arrivalSeconds, cars });
         }
       }
 
-      entity.pos = tripUpdateEnd;
+      reader.pos = tripUpdateEnd;
     }
 
+    reader.len = feedLen;
     reader.pos = entityEnd;
   }
 

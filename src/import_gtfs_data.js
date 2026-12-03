@@ -8,8 +8,8 @@
  * for no benefit.
  *
  * Output shape: for every (route, stop) pair, the scheduled arrival times
- * grouped by service (e.g. weekday / saturday / sunday), stored as minutes
- * since midnight. Run with `npm run import-gtfs`.
+ * grouped by distinct day pattern (e.g. Mon-Thu / Friday / Saturday / Sunday),
+ * stored as minutes since midnight. Run with `npm run import-gtfs`.
  */
 
 import { config } from "./config.js";
@@ -54,7 +54,7 @@ const calendars = getCalendars({}, [
   "friday",
   "saturday",
 ]);
-const services = calendars.map((c) => c.service_id).sort();
+const serviceIds = calendars.map((c) => c.service_id).sort();
 
 // Day-of-week flags, so the worker can pick today's service without shipping
 // the full calendar dates range.
@@ -109,22 +109,36 @@ const stopNames = new Map(
   ])
 );
 
-// Per-service minute lists compress well; keep them sorted and de-duplicated.
+// Collapse calendar services into the distinct sets of services that run on
+// each day. Weekdays share one group, which avoids shipping duplicate arrays
+// and lets the worker look up a single pre-merged schedule per request.
+const serviceSets = Array.from({ length: 7 }, (_, day) =>
+  serviceIds.filter((service) => serviceDays[service][day] === 1)
+);
+const dayGroups = serviceSets.map((services) => services.join("+"));
+const groups = [...new Set(dayGroups)];
+const groupServices = new Map(
+  groups.map((group) => [group, group ? group.split("+") : []])
+);
+
+// Per-group minute lists compress well; keep them sorted and de-duplicated.
 const output = {};
 for (const [key, byService] of [...schedules.entries()].sort()) {
-  output[key] = Object.fromEntries(
-    [...byService.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([service, times]) => [
-        service,
-        [...new Set(times)].sort((a, b) => a - b),
-      ])
-  );
+  const byGroup = {};
+  for (const group of groups) {
+    const times = [];
+    for (const service of groupServices.get(group)) {
+      times.push(...(byService.get(service) ?? []));
+    }
+    if (times.length > 0) {
+      byGroup[group] = [...new Set(times)].sort((a, b) => a - b);
+    }
+  }
+  output[key] = byGroup;
 }
 
 const data = {
-  services,
-  serviceDays,
+  dayGroups,
   routes: Object.fromEntries(
     [...railRouteIds].sort().map((id) => [id, routeNames.get(id)])
   ),
@@ -140,15 +154,13 @@ fs.writeFileSync(
 // ${new Date().toISOString()} from ${config.agencies[0].url}
 
 export interface GtfsSchedule {
-  /** Service ids, e.g. weekday / saturday / sunday. */
-  services: string[];
-  /** service_id -> [sun, mon, tue, wed, thu, fri, sat] flags. */
-  serviceDays: Record<string, number[]>;
+  /** [sun, mon, tue, wed, thu, fri, sat] -> day-group id. */
+  dayGroups: string[];
   /** route_id -> display name. */
   routes: Record<string, string>;
   /** stop_id -> display name. */
   stops: Record<string, string>;
-  /** "route_id|stop_id" -> service_id -> arrival minutes since midnight. */
+  /** "route_id|stop_id" -> day-group id -> arrival minutes since midnight. */
   schedules: Record<string, Record<string, number[]>>;
 }
 
@@ -161,7 +173,7 @@ const pairs = Object.keys(output).length;
 console.log(
   `Wrote src/gtfs_schedule.ts: ${railRouteIds.size} routes, ` +
     `${stopIds.size} stops, ${pairs} (route, stop) pairs, ` +
-    `${services.length} services`
+    `${groups.length} day groups`
 );
 
 closeDb(db);
