@@ -8,7 +8,7 @@ await build({
   platform: "neutral",
   mainFields: ["module", "main"],
   conditions: ["workerd", "worker", "browser"],
-  external: ["node:*"],
+  external: ["node:*", "cloudflare:workers"],
   legalComments: "none",
   outfile: "dist/index.js",
   logLevel: "info",

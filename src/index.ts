@@ -1,3 +1,4 @@
+import { tracing } from "cloudflare:workers";
 import { Hono } from "hono";
 import { StatusCodes } from "http-status-codes";
 import { DATA } from "./gtfs_schedule.js";
@@ -27,6 +28,11 @@ app.get("/", async (c) => {
       StatusCodes.BAD_REQUEST
     );
   }
+
+  const requestSpan = tracing.getActiveSpan();
+  requestSpan?.updateName("GET /");
+  requestSpan?.setAttribute("transit.route_id", route_id);
+  requestSpan?.setAttribute("transit.stop_id", stop_id);
 
   interface Train {
     cars: string[];
@@ -59,11 +65,37 @@ app.get("/", async (c) => {
   const nextScheduledMs = trains.length
     ? trains[0].scheduledTime.getTime() - now.getTime()
     : Number.POSITIVE_INFINITY;
-  const predictions = await getStopPredictions(
-    route_id,
-    stop_id,
-    now.getTime(),
-    nextScheduledMs
+  const predictions = await tracing.enterSpan(
+    "prediction.get",
+    async (span) => {
+      const result = await getStopPredictions(
+        route_id,
+        stop_id,
+        now.getTime(),
+        nextScheduledMs
+      );
+      span.setAttribute("prediction.cache_status", result.cacheStatus);
+      span.setAttribute("prediction.cache_age_ms", result.cacheAgeMs);
+      span.setAttribute(
+        "prediction.refresh_interval_ms",
+        result.refreshIntervalMs
+      );
+      span.setAttribute("prediction.arrivals", result.arrivals.length);
+
+      if (result.cacheStatus !== "hit") {
+        console.log({
+          event: "prediction_cache",
+          route_id,
+          stop_id,
+          status: result.cacheStatus,
+          cache_age_ms: result.cacheAgeMs,
+          refresh_interval_ms: result.refreshIntervalMs,
+          arrivals: result.arrivals.length,
+        });
+      }
+
+      return result;
+    }
   );
 
   // Match each live arrival to the nearest scheduled slot ahead of it.

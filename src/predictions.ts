@@ -1,5 +1,6 @@
 /// <reference lib="dom" />
 
+import { tracing } from "cloudflare:workers";
 import { extractStopUpdates, type StopUpdate } from "./gtfs_rt.js";
 import { GTFSRT_URL } from "./config.js";
 
@@ -17,6 +18,8 @@ interface PredictionPayload {
 export interface PredictionResult {
   arrivals: StopUpdate[];
   cacheStatus: "hit" | "miss" | "refresh" | "stale";
+  cacheAgeMs: number;
+  refreshIntervalMs: number;
 }
 
 interface WorkerCacheStorage extends CacheStorage {
@@ -78,9 +81,15 @@ async function fetchPredictions(
     throw new Error(`RTD feed returned ${response.status}`);
   }
   const body = new Uint8Array(await response.arrayBuffer());
+  const arrivals = tracing.enterSpan("gtfs_rt.parse", (span) => {
+    span.setAttribute("gtfs.feed_bytes", body.byteLength);
+    const parsed = extractStopUpdates(body, routeId, stopId);
+    span.setAttribute("gtfs.arrivals", parsed.length);
+    return parsed;
+  });
   return {
     fetchedAt: Date.now(),
-    arrivals: extractStopUpdates(body, routeId, stopId),
+    arrivals,
   };
 }
 
@@ -115,20 +124,44 @@ export async function getStopPredictions(
       nextLiveArrivalMs(cached, nowMs),
       nextScheduledMs
     );
-    if (nowMs - cached.fetchedAt < refreshIntervalMs(msToArrival)) {
-      return { arrivals: cached.arrivals, cacheStatus: "hit" };
+    const refreshMs = refreshIntervalMs(msToArrival);
+    const cacheAgeMs = nowMs - cached.fetchedAt;
+    if (cacheAgeMs < refreshMs) {
+      return {
+        arrivals: cached.arrivals,
+        cacheStatus: "hit",
+        cacheAgeMs,
+        refreshIntervalMs: refreshMs,
+      };
     }
   }
 
   try {
     const fresh = await fetchPredictions(routeId, stopId);
     await writeCache(routeId, stopId, fresh);
+    const msToArrival = Math.min(
+      nextLiveArrivalMs(fresh, nowMs),
+      nextScheduledMs
+    );
     return {
       arrivals: fresh.arrivals,
       cacheStatus: cached ? "refresh" : "miss",
+      cacheAgeMs: 0,
+      refreshIntervalMs: refreshIntervalMs(msToArrival),
     };
   } catch (error) {
-    if (cached) return { arrivals: cached.arrivals, cacheStatus: "stale" };
+    if (cached) {
+      const msToArrival = Math.min(
+        nextLiveArrivalMs(cached, nowMs),
+        nextScheduledMs
+      );
+      return {
+        arrivals: cached.arrivals,
+        cacheStatus: "stale",
+        cacheAgeMs: nowMs - cached.fetchedAt,
+        refreshIntervalMs: refreshIntervalMs(msToArrival),
+      };
+    }
     throw error;
   }
 }
