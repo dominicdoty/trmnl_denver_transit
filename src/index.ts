@@ -12,6 +12,12 @@ const tFmt = new Intl.DateTimeFormat([], {
   timeStyle: "short",
 });
 const DEFAULT_CARS: string[] = [];
+const MAX_TRAINS = 10;
+// A live arrival may be matched to a scheduled slot up to this many minutes
+// after the slot's scheduled time. The same lookback keeps those slots around
+// long enough for a late train to be matched.
+const LATE_TRAIN_WINDOW_MINUTES = 15;
+const LATE_TRAIN_WINDOW_MS = LATE_TRAIN_WINDOW_MINUTES * 60_000;
 
 app.get("/", async (c) => {
   const {
@@ -48,7 +54,13 @@ app.get("/", async (c) => {
   // Scheduled departures come from the baked GTFS schedule.
   const now = new Date(Date.now());
   const local = localNow(now);
-  const scheduled = upcomingArrivals(route_id, stop_id, 10, local);
+  const scheduled = upcomingArrivals(
+    route_id,
+    stop_id,
+    MAX_TRAINS + LATE_TRAIN_WINDOW_MINUTES + 1,
+    local,
+    LATE_TRAIN_WINDOW_MINUTES
+  );
 
   const trains: Train[] = scheduled.map((minutes) => {
     const scheduledTime = minutesToDate(minutes, local);
@@ -62,8 +74,11 @@ app.get("/", async (c) => {
 
   // Cache predictions per route/stop. Refresh more often as the next arrival
   // gets closer; the cache is per-colo and best-effort.
-  const nextScheduledMs = trains.length
-    ? trains[0].scheduledTime.getTime() - now.getTime()
+  const nextScheduled = trains.find(
+    (train) => train.scheduledTime.getTime() > now.getTime()
+  );
+  const nextScheduledMs = nextScheduled
+    ? nextScheduled.scheduledTime.getTime() - now.getTime()
     : Number.POSITIVE_INFINITY;
   const predictions = await tracing.enterSpan(
     "prediction.get",
@@ -98,21 +113,42 @@ app.get("/", async (c) => {
     }
   );
 
-  // Match each live arrival to the nearest scheduled slot ahead of it.
-  for (const update of predictions.arrivals) {
+  // Match live arrivals to scheduled slots. The lookback slots may be in the
+  // past, which lets a late train stay on the board after its scheduled time
+  // passes. Each live arrival is assigned to at most one slot.
+  const matched = new Set<Train>();
+  const liveArrivals = [...predictions.arrivals].sort(
+    (a, b) => a.arrivalSeconds - b.arrivalSeconds
+  );
+  for (const update of liveArrivals) {
     const arrivalTime = new Date(update.arrivalSeconds * 1000);
-    for (const train of trains) {
-      const tDeltaMin =
-        (arrivalTime.getTime() - train.scheduledTime.getTime()) / 1000 / 60;
-      if (tDeltaMin > 0 && tDeltaMin < 15) {
-        train.cars = update.cars;
-        train.actualTime = arrivalTime;
-        train.isLate = true;
+    let train: Train | undefined;
+    let bestDeltaMs = Number.POSITIVE_INFINITY;
+    for (const candidate of trains) {
+      if (matched.has(candidate)) continue;
+      const deltaMs = arrivalTime.getTime() - candidate.scheduledTime.getTime();
+      if (deltaMs < 0 || deltaMs >= LATE_TRAIN_WINDOW_MS) continue;
+      if (deltaMs < bestDeltaMs) {
+        train = candidate;
+        bestDeltaMs = deltaMs;
       }
     }
+    if (!train) continue;
+
+    train.cars = update.cars;
+    train.actualTime = arrivalTime;
+    train.isLate = arrivalTime.getTime() > train.scheduledTime.getTime();
+    matched.add(train);
   }
 
-  const trainJson = trains.map((v) => ({
+  // Drop slots whose actual arrival has already passed, then return the next
+  // MAX_TRAINS in actual arrival order.
+  const upcomingTrains = trains
+    .filter((train) => train.actualTime.getTime() > now.getTime())
+    .sort((a, b) => a.actualTime.getTime() - b.actualTime.getTime())
+    .slice(0, MAX_TRAINS);
+
+  const trainJson = upcomingTrains.map((v) => ({
     cars: v.cars,
     scheduledTime: tFmt.format(v.scheduledTime),
     actualTime: tFmt.format(v.actualTime),

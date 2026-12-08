@@ -69,14 +69,19 @@ function lowerBound(sorted: number[], target: number): number {
 }
 
 /**
- * Returns the next `limit` scheduled arrivals at `stopId` on `routeId`,
- * as minutes since local midnight (may exceed 1440 for after-midnight trips).
+ * Returns up to `limit` scheduled arrivals at `stopId` on `routeId`, as minutes
+ * since local midnight (may exceed 1440 for after-midnight trips).
+ *
+ * `lookbackMinutes` also includes slots that departed up to that many minutes
+ * ago. That keeps a late train's scheduled slot available for real-time
+ * matching after the slot's scheduled time has passed.
  */
 export function upcomingArrivals(
   routeId: string,
   stopId: string,
   limit: number,
-  local: ServiceDate
+  local: ServiceDate,
+  lookbackMinutes = 0
 ): number[] {
   const day = WEEKDAY_NAMES.indexOf(local.weekday);
   if (day < 0) return [];
@@ -87,9 +92,10 @@ export function upcomingArrivals(
   const sorted = DATA.schedules[`${routeId}|${stopId}`]?.[group];
   if (!sorted || sorted.length === 0) return [];
 
+  const from = local.minutesOfDay - lookbackMinutes;
   const arrivals: number[] = [];
   for (
-    let i = lowerBound(sorted, local.minutesOfDay);
+    let i = lowerBound(sorted, from);
     i < sorted.length && arrivals.length < limit;
     i++
   ) {
